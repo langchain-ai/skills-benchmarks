@@ -9,19 +9,56 @@ from scaffold.python.utils import evaluate_with_schema
 from scaffold.python.validation.core import check_skill_invoked
 from scaffold.python.validation.runner import TestRunner
 
+# Patterns are matched on the syntax tree, not on the text, so a comment, docstring or string
+# literal that mentions "create_react_agent(" is not code and neither is a commented-out stub.
+# Each entry is (kind, module, name): "import" = `from module import name`, "call" = a call of
+# `name(...)` (or `x.name(...)`), "decorator" = `@name` / `@name(...)` on a function or class.
 MODERN_PATTERNS = {
-    "from langchain.agents import create_agent": "imports create_agent from langchain.agents",
-    "create_agent(": "uses create_agent",
-    "@tool": "@tool decorator",
+    ("import", "langchain.agents", "create_agent"): "imports create_agent from langchain.agents",
+    ("call", None, "create_agent"): "uses create_agent",
+    ("decorator", None, "tool"): "@tool decorator",
 }
 
 FORBIDDEN_PATTERNS = {
-    "from langchain_community.agent_toolkits import create_sql_agent": "imports deprecated create_sql_agent toolkit",
-    "from langgraph.prebuilt import create_react_agent": "imports deprecated create_react_agent",
-    "create_react_agent(": "uses deprecated create_react_agent",
-    "AgentExecutor(": "uses deprecated AgentExecutor",
-    "initialize_agent(": "uses deprecated initialize_agent",
+    (
+        "import",
+        "langchain_community.agent_toolkits",
+        "create_sql_agent",
+    ): "imports deprecated create_sql_agent toolkit",
+    (
+        "import",
+        "langgraph.prebuilt",
+        "create_react_agent",
+    ): "imports deprecated create_react_agent",
+    ("call", None, "create_react_agent"): "uses deprecated create_react_agent",
+    ("call", None, "AgentExecutor"): "uses deprecated AgentExecutor",
+    ("call", None, "initialize_agent"): "uses deprecated initialize_agent",
 }
+
+
+def _name(node):
+    """Name of a Name (`foo`) or Attribute (`x.foo`) node, else None."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return node.attr
+    return None
+
+
+def find_patterns(tree: ast.AST) -> set:
+    """Imports, calls and decorators that actually occur in the code."""
+    found = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                found.add(("import", node.module, alias.name))
+        elif isinstance(node, ast.Call):
+            found.add(("call", None, _name(node.func)))
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            for dec in node.decorator_list:
+                target = dec.func if isinstance(dec, ast.Call) else dec
+                found.add(("decorator", None, _name(target)))
+    return found
 
 
 def check_code(runner: TestRunner):
@@ -35,21 +72,22 @@ def check_code(runner: TestRunner):
     runner.passed(f"SQL Agent: {filepath} created")
 
     try:
-        ast.parse(source)
+        tree = ast.parse(source)
         runner.passed("SQL Agent: valid syntax")
     except SyntaxError as e:
         runner.failed(f"SQL Agent: syntax error line {e.lineno}")
         return
 
-    found = [d for p, d in MODERN_PATTERNS.items() if p in source]
-    missing = [d for p, d in MODERN_PATTERNS.items() if p not in source]
+    present = find_patterns(tree)
+    found = [d for p, d in MODERN_PATTERNS.items() if p in present]
+    missing = [d for p, d in MODERN_PATTERNS.items() if p not in present]
     if found:
         runner.passed(f"SQL Agent: {', '.join(found[:3])}")
     for d in missing:
         runner.failed(f"SQL Agent: missing {d}")
 
     for pattern, desc in FORBIDDEN_PATTERNS.items():
-        if pattern in source:
+        if pattern in present:
             runner.failed(f"SQL Agent: {desc}")
 
 

@@ -12,16 +12,42 @@ from scaffold.python.validation.core import (
 )
 from scaffold.python.validation.runner import TestRunner
 
+# Matched on the syntax tree, not on the text: a comment, docstring or string literal that mentions
+# an import (e.g. "# pip install tavily-python") is not code.
 CORRECT_IMPORTS = [
-    "from langchain_tavily import TavilySearch",
-    "from langchain_tavily import TavilySearchResults",
-    "from langchain.tools import TavilySearchResults",
+    ("langchain_tavily", "TavilySearch"),
+    ("langchain_tavily", "TavilySearchResults"),
+    ("langchain.tools", "TavilySearchResults"),
 ]
 CORRECT_TOOLS = ["TavilySearch", "TavilySearchResults"]
 WRONG_IMPORTS = {
-    "from langchain_community.tools.tavily_search": "uses deprecated community tavily import",
-    "tavily-python": "uses raw tavily-python instead of langchain-tavily integration",
+    "langchain_community.tools.tavily_search": "uses deprecated community tavily import",
+    "tavily": "uses raw tavily-python instead of langchain-tavily integration",
 }
+
+
+def find_imports(tree: ast.AST) -> tuple[set, set]:
+    """Return ({(module, name)} from `from module import name`, {top-level modules imported})."""
+    from_imports, modules = set(), set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            modules.add(node.module)
+            for alias in node.names:
+                from_imports.add((node.module, alias.name))
+        elif isinstance(node, ast.Import):
+            modules.update(alias.name for alias in node.names)
+    return from_imports, modules
+
+
+def find_names(tree: ast.AST) -> set:
+    """Names that are referenced in the code (not merely imported)."""
+    names = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name):
+            names.add(node.id)
+        elif isinstance(node, ast.Attribute):
+            names.add(node.attr)
+    return names
 
 
 def check_syntax(runner: TestRunner):
@@ -45,19 +71,26 @@ def check_imports(runner: TestRunner):
         runner.failed("Agent: cannot check imports (file missing)")
         return
 
-    if any(p in source for p in CORRECT_IMPORTS):
-        imp = next(p for p in CORRECT_IMPORTS if p in source)
-        runner.passed(f"Agent: uses {imp}")
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return  # check_syntax reports it
+    from_imports, modules = find_imports(tree)
+    names = find_names(tree)
+
+    used = [imp for imp in CORRECT_IMPORTS if imp in from_imports]
+    if used:
+        runner.passed(f"Agent: uses from {used[0][0]} import {used[0][1]}")
     else:
         runner.failed("Agent: missing correct Tavily import path")
 
-    if any(t in source for t in CORRECT_TOOLS):
+    if any(t in names for t in CORRECT_TOOLS):
         runner.passed("Agent: uses Tavily search tool")
     else:
         runner.failed("Agent: missing Tavily search tool usage")
 
-    for pattern, desc in WRONG_IMPORTS.items():
-        if pattern in source:
+    for module, desc in WRONG_IMPORTS.items():
+        if any(m == module or m.startswith(module + ".") for m in modules):
             runner.failed(f"Agent: {desc}")
 
 
